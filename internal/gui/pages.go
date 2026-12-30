@@ -2,6 +2,7 @@ package gui
 
 import (
 	"fmt"
+	"image"
 	"image/color"
 	"os"
 	"strconv"
@@ -1663,6 +1664,14 @@ func (ui *UI) settings(gtx layout.Context, view app.View) layout.Dimensions {
 		}),
 		layout.Rigid(gap(unit.Dp(20))),
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return ui.label(gtx, unit.Sp(12), font.Bold, theme.Mono, ui.th.Mute, "UPDATES")
+		}),
+		layout.Rigid(gap(unit.Dp(6))),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return ui.updatesPlate(gtx, view)
+		}),
+		layout.Rigid(gap(unit.Dp(20))),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			return ui.label(gtx, unit.Sp(12), font.Bold, theme.Mono, ui.th.Mute, "SYSTEM & STORAGE")
 		}),
 		layout.Rigid(gap(unit.Dp(6))),
@@ -1720,7 +1729,178 @@ func (ui *UI) settings(gtx layout.Context, view app.View) layout.Dimensions {
 			})
 		}),
 	)
-	return layout.Flex{Axis: layout.Vertical}.Layout(gtx, kids...)
+	return ui.vlist(gtx, &ui.settingsList, 1, func(gtx layout.Context, _ int) layout.Dimensions {
+		return layout.Inset{Right: unit.Dp(8), Bottom: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			return layout.Flex{Axis: layout.Vertical}.Layout(gtx, kids...)
+		})
+	})
+}
+
+func (ui *UI) updatesPlate(gtx layout.Context, view app.View) layout.Dimensions {
+	upd := view.Update
+	busy := upd.Status == app.UpdateChecking || upd.Status == app.UpdateInstalling || upd.Status == app.UpdateRestarting
+	if !busy && ui.checkUpdateBtn.Clicked(gtx) && ui.app != nil {
+		ui.app.CheckForUpdate()
+	}
+	if !busy && upd.HasInstall && (upd.Status == app.UpdateAvailable || upd.Status == app.UpdateError) {
+		if ui.installUpdateBtn.Clicked(gtx) && ui.app != nil {
+			ui.app.InstallUpdateAndRestart()
+		}
+	}
+
+	statusCol := ui.th.Mute
+	statusText := "Check GitHub releases for a newer version of PortPilot."
+	switch upd.Status {
+	case app.UpdateChecking:
+		statusCol = ui.th.Stamp
+		statusText = upd.Message
+	case app.UpdateUpToDate:
+		statusCol = ui.th.Olive
+		statusText = upd.Message
+	case app.UpdateAvailable:
+		statusCol = ui.th.Olive
+		statusText = upd.Message
+	case app.UpdateInstalling:
+		statusCol = ui.th.Stamp
+		if upd.Total > 0 {
+			pct := upd.Downloaded * 100 / upd.Total
+			if pct > 100 {
+				pct = 100
+			}
+			statusText = fmt.Sprintf("Downloading and verifying %s... %d%% (%s / %s)",
+				upd.LatestVersion, pct, formatOctets(uint64(upd.Downloaded)), formatOctets(uint64(upd.Total)))
+		} else if upd.Downloaded > 0 {
+			statusText = fmt.Sprintf("Downloading and verifying %s... %s",
+				upd.LatestVersion, formatOctets(uint64(upd.Downloaded)))
+		} else {
+			statusText = upd.Message
+		}
+	case app.UpdateRestarting:
+		statusCol = ui.th.Olive
+		statusText = upd.Message
+	case app.UpdateError:
+		statusCol = ui.th.Signal
+		statusText = upd.Message
+	}
+
+	return plate(gtx, ui.th.Plate, ui.th.Rule, func(gtx layout.Context) layout.Dimensions {
+		return layout.Inset{Top: unit.Dp(12), Bottom: unit.Dp(12), Left: unit.Dp(14), Right: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			rows := []layout.FlexChild{
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					btnRow := []layout.FlexChild{
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return ui.label(gtx, unit.Sp(12), font.Bold, theme.Mono, ui.th.Ink, "Current: "+version.Number)
+						}),
+						layout.Rigid(hgap(unit.Dp(10))),
+					}
+					if upd.LatestVersion != "" {
+						verCol := ui.th.Mute
+						if upd.Status == app.UpdateAvailable || upd.Status == app.UpdateRestarting {
+							verCol = ui.th.Olive
+						}
+						btnRow = append(btnRow, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return ui.label(gtx, unit.Sp(12), font.Bold, theme.Mono, verCol, "Latest: "+upd.LatestVersion)
+						}))
+					}
+					btnRow = append(btnRow,
+						layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+							return layout.E.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								var actions []layout.FlexChild
+								if upd.HasInstall && (upd.Status == app.UpdateAvailable || upd.Status == app.UpdateError) {
+									actions = append(actions,
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											return ui.successButton(gtx, &ui.installUpdateBtn, "UPDATE & RESTART")
+										}),
+										layout.Rigid(hgap(unit.Dp(8))),
+									)
+								}
+								actions = append(actions, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									if busy {
+										lbl := "WORKING..."
+										switch upd.Status {
+										case app.UpdateChecking:
+											lbl = "CHECKING..."
+										case app.UpdateInstalling:
+											lbl = "UPDATING..."
+										case app.UpdateRestarting:
+											lbl = "RESTARTING..."
+										}
+										return ui.disabledButton(gtx, lbl)
+									}
+									return ui.button(gtx, &ui.checkUpdateBtn, "CHECK FOR UPDATE", false)
+								}))
+								return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, actions...)
+							})
+						}),
+					)
+					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, btnRow...)
+				}),
+				layout.Rigid(gap(unit.Dp(8))),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return ui.wrap(gtx, unit.Sp(12), statusCol, statusText)
+				}),
+			}
+
+			if upd.Status == app.UpdateInstalling && upd.Total > 0 {
+				ratio := float64(upd.Downloaded) / float64(upd.Total)
+				if ratio < 0 {
+					ratio = 0
+				} else if ratio > 1 {
+					ratio = 1
+				}
+				rows = append(rows,
+					layout.Rigid(gap(unit.Dp(8))),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						barW := gtx.Constraints.Max.X
+						barH := gtx.Dp(unit.Dp(6))
+						fill(gtx.Ops, image.Rect(0, 0, barW, barH), ui.th.Rule)
+						fillW := int(float64(barW) * ratio)
+						if fillW > 0 {
+							fill(gtx.Ops, image.Rect(0, 0, fillW, barH), ui.th.Olive)
+						}
+						return layout.Dimensions{Size: image.Pt(barW, barH)}
+					}),
+				)
+			}
+
+			if upd.AssetName != "" && (upd.Status == app.UpdateAvailable || upd.Status == app.UpdateInstalling || upd.Status == app.UpdateError) {
+				assetInfo := upd.AssetName
+				if upd.AssetSize > 0 {
+					assetInfo += " · " + formatOctets(uint64(upd.AssetSize))
+				}
+				rows = append(rows,
+					layout.Rigid(gap(unit.Dp(6))),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return ui.label(gtx, unit.Sp(11), font.Normal, theme.Mono, ui.th.Mute, "Package: "+assetInfo)
+					}),
+				)
+			}
+
+			if upd.ReleaseNotes != "" && upd.Status == app.UpdateAvailable {
+				rows = append(rows,
+					layout.Rigid(gap(unit.Dp(6))),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return plate(gtx, ui.th.Raised, ui.th.Rule, func(gtx layout.Context) layout.Dimensions {
+							return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(6), Left: unit.Dp(8), Right: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								return ui.wrap(gtx, unit.Sp(11), ui.th.Mute, upd.ReleaseNotes)
+							})
+						})
+					}),
+				)
+			}
+
+			if upd.ReleaseURL != "" && (upd.Status == app.UpdateAvailable || upd.Status == app.UpdateError) {
+				rows = append(rows,
+					layout.Rigid(gap(unit.Dp(4))),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return ui.label(gtx, unit.Sp(11), font.Normal, theme.Mono, ui.th.Mute, upd.ReleaseURL)
+					}),
+				)
+			}
+
+			return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
+		})
+	})
 }
 
 func (ui *UI) stringList(gtx layout.Context, list *widget.List, lines []string) layout.Dimensions {

@@ -70,6 +70,9 @@ type UI struct {
 	logRetentionEditor widget.Editor
 	logRotateNowBtn    widget.Clickable
 	logPresetBtns      [5]widget.Clickable
+	settingsList       widget.List
+	checkUpdateBtn     widget.Clickable
+	installUpdateBtn   widget.Clickable
 	svcList       widget.List
 	fwList        widget.List
 	boxList            widget.List
@@ -200,6 +203,7 @@ func Run(application *app.App) error {
 	ui.ifaceList.Axis = layout.Vertical
 	ui.diagList.Axis = layout.Vertical
 	ui.diagDetailList.Axis = layout.Vertical
+	ui.settingsList.Axis = layout.Vertical
 	ui.diagRawEditor.ReadOnly = true
 	ui.diagJsonEditor.ReadOnly = true
 
@@ -212,7 +216,11 @@ func Run(application *app.App) error {
 	)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go application.Loop(ctx, w.Invalidate)
+	loopDone := make(chan struct{})
+	go func() {
+		defer close(loopDone)
+		application.Loop(ctx, w.Invalidate)
+	}()
 	go func() {
 		tick := time.NewTicker(250 * time.Millisecond)
 		defer tick.Stop()
@@ -227,11 +235,22 @@ func Run(application *app.App) error {
 	}()
 	var ops op.Ops
 	for {
+		if application.HasPendingRestart() {
+			cancel()
+			<-loopDone
+			return nil
+		}
 		switch e := w.Event().(type) {
 		case gioapp.DestroyEvent:
 			cancel()
+			<-loopDone
 			return e.Err
 		case gioapp.FrameEvent:
+			if application.HasPendingRestart() {
+				cancel()
+				<-loopDone
+				return nil
+			}
 			gtx := gioapp.NewContext(&ops, e)
 			ui.layout(gtx)
 			e.Frame(gtx.Ops)

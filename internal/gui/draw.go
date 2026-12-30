@@ -137,6 +137,14 @@ func (ui *UI) warningButton(gtx layout.Context, click *widget.Clickable, txt str
 	})
 }
 
+func (ui *UI) disabledButton(gtx layout.Context, txt string) layout.Dimensions {
+	return plate(gtx, ui.th.Raised, ui.th.Rule, func(gtx layout.Context) layout.Dimensions {
+		return layout.Inset{Top: unit.Dp(7), Bottom: unit.Dp(7), Left: unit.Dp(10), Right: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			return ui.label(gtx, unit.Sp(12), font.Bold, theme.Sans, ui.th.Mute, txt)
+		})
+	})
+}
+
 func drawLockIcon(gtx layout.Context, col color.NRGBA, locked bool) layout.Dimensions {
 	w := gtx.Dp(unit.Dp(13))
 	h := gtx.Dp(unit.Dp(15))

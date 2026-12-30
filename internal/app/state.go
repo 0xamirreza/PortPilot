@@ -41,6 +41,35 @@ type View struct {
 	Authorized       bool
 	LogPath          string
 	LogRetentionDays int
+	Update           UpdateState
+}
+
+// UpdateStatus represents the lifecycle of the GitHub self-updater.
+type UpdateStatus string
+
+const (
+	UpdateIdle       UpdateStatus = ""
+	UpdateChecking   UpdateStatus = "checking"
+	UpdateUpToDate   UpdateStatus = "up_to_date"
+	UpdateAvailable  UpdateStatus = "available"
+	UpdateInstalling UpdateStatus = "installing"
+	UpdateRestarting UpdateStatus = "restarting"
+	UpdateError      UpdateStatus = "error"
+)
+
+// UpdateState holds the update status rendered on the Settings screen.
+type UpdateState struct {
+	Status        UpdateStatus
+	LatestVersion string
+	ReleaseURL    string
+	ReleaseNotes  string
+	AssetName     string
+	AssetSize     int64
+	Downloaded    int64
+	Total         int64
+	HasInstall    bool
+	Message       string
+	CheckedAt     time.Time
 }
 
 // Store publishes the latest view to the GUI.
@@ -195,6 +224,13 @@ func (s *Store) SetBusy(text string) {
 func (s *Store) SetBanner(text string) {
 	s.mu.Lock()
 	s.view.Banner = text
+	s.mu.Unlock()
+}
+
+// SetUpdate publishes the latest GitHub updater state.
+func (s *Store) SetUpdate(u UpdateState) {
+	s.mu.Lock()
+	s.view.Update = u
 	s.mu.Unlock()
 }
 

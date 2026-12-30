@@ -3,6 +3,7 @@ package events
 
 const (
 	ActionAppStart    = "APPLICATION_START"
+	ActionAppUpdate   = "APPLICATION_UPDATE"
 	ActionSettings    = "SETTINGS_UPDATE"
 	ActionFWRead      = "FIREWALL_READ"
 	ActionFWApply     = "FIREWALL_APPLY"

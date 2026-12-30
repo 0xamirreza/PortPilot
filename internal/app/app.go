@@ -9,6 +9,7 @@ import (
 	"os/user"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/0xamirreza/portpilot/internal/config"
@@ -22,24 +23,31 @@ import (
 	"github.com/0xamirreza/portpilot/internal/storage/sqlite"
 	"github.com/0xamirreza/portpilot/internal/system/distro"
 	"github.com/0xamirreza/portpilot/internal/system/privilege"
+	"github.com/0xamirreza/portpilot/internal/updater"
+	"github.com/0xamirreza/portpilot/internal/version"
 )
 
 // App is the unprivileged process: config, database, and discovery.
 type App struct {
-	paths      config.Paths
-	cfg        config.File
-	log        *slog.Logger
-	logFile    *os.File
-	db         *sql.DB
-	history    *repositories.History
-	rules      *repositories.Rules
-	settings   *repositories.Settings
-	store      *Store
-	engine     *sockets.Engine
-	userName   string
-	invalidate func()
-	svcTick    int
-	wantBoxes  bool
+	paths         config.Paths
+	cfg           config.File
+	log           *slog.Logger
+	logFile       *os.File
+	db            *sql.DB
+	history       *repositories.History
+	rules         *repositories.Rules
+	settings      *repositories.Settings
+	store         *Store
+	engine        *sockets.Engine
+	userName      string
+	invalidate    func()
+	svcTick       int
+	wantBoxes     bool
+	updater       *updater.Client
+	updateMu      sync.Mutex
+	updateBusy    bool
+	lastCheck     *updater.CheckResult
+	restartTarget *updater.Target
 }
 
 // Open prepares directories, the database, and logging. It does not scan.
@@ -106,6 +114,7 @@ func Open() (*App, error) {
 		store:    NewStore(cfg.Theme, cfg.Refresh(), distro.Detect(), paths.Config, paths.DataDir, banner, paths.Log, cfg.LogRetentionDays),
 		engine:   &sockets.Engine{},
 		userName: name,
+		updater:  updater.NewClient(version.Number),
 	}, nil
 }
 
@@ -407,6 +416,218 @@ func (a *App) rememberRule(msg privilege.Message, detail string, ok bool) {
 		} else {
 			_ = a.rules.Delete(ctx, id)
 		}
+	}
+}
+
+// CheckForUpdate queries GitHub Releases off the UI goroutine.
+func (a *App) CheckForUpdate() {
+	a.updateMu.Lock()
+	if a.updateBusy {
+		a.updateMu.Unlock()
+		return
+	}
+	a.updateBusy = true
+	a.updateMu.Unlock()
+
+	go func() {
+		defer func() {
+			a.updateMu.Lock()
+			a.updateBusy = false
+			a.updateMu.Unlock()
+		}()
+
+		a.store.SetUpdate(UpdateState{
+			Status:  UpdateChecking,
+			Message: "Checking GitHub for updates...",
+		})
+		a.notify()
+
+		res, err := a.updater.Check(context.Background(), version.Number)
+		if err != nil {
+			a.store.SetUpdate(UpdateState{
+				Status:    UpdateError,
+				Message:   err.Error(),
+				CheckedAt: time.Now(),
+			})
+			a.log.Warn("update_check_failed", "err", err)
+			_ = a.history.Insert(context.Background(), repositories.Entry{
+				Action: events.ActionAppUpdate,
+				Result: events.ResultFailed,
+				Target: "check",
+				Detail: err.Error(),
+				User:   a.userName,
+			})
+			a.notify()
+			return
+		}
+
+		a.updateMu.Lock()
+		copied := res
+		a.lastCheck = &copied
+		a.updateMu.Unlock()
+
+		state := UpdateState{
+			LatestVersion: res.LatestVersion,
+			ReleaseURL:    res.ReleaseURL,
+			ReleaseNotes:  res.ReleaseNotes,
+			AssetName:     res.Asset.Name,
+			AssetSize:     res.Asset.Size,
+			HasInstall:    res.UpdateAvailable && res.Asset.URL != "" && res.ChecksumAsset.URL != "",
+			CheckedAt:     res.CheckedAt,
+		}
+		if res.UpdateAvailable {
+			state.Status = UpdateAvailable
+			state.Message = fmt.Sprintf("New version available: %s", res.LatestVersion)
+			if res.Asset.URL == "" {
+				state.Message = fmt.Sprintf("New version available: %s (no package for this architecture; download from GitHub)", res.LatestVersion)
+			} else if res.ChecksumAsset.URL == "" {
+				state.Message = fmt.Sprintf("New version available: %s (missing SHA-256 checksum; automatic install refused)", res.LatestVersion)
+			}
+		} else {
+			state.Status = UpdateUpToDate
+			state.Message = fmt.Sprintf("You are on the latest version (%s).", version.Number)
+		}
+		a.store.SetUpdate(state)
+		a.log.Info("update_check", "current", version.Number, "latest", res.LatestVersion, "available", res.UpdateAvailable)
+		_ = a.history.Insert(context.Background(), repositories.Entry{
+			Action: events.ActionAppUpdate,
+			Result: events.ResultSuccess,
+			Target: res.LatestVersion,
+			Detail: state.Message,
+			User:   a.userName,
+		})
+		a.notify()
+	}()
+}
+
+// InstallUpdateAndRestart downloads, verifies, installs the latest checked update,
+// and marks the application to restart cleanly on the next event cycle.
+func (a *App) InstallUpdateAndRestart() {
+	a.updateMu.Lock()
+	if a.updateBusy || a.lastCheck == nil || !a.lastCheck.UpdateAvailable {
+		a.updateMu.Unlock()
+		return
+	}
+	res := *a.lastCheck
+	a.updateBusy = true
+	a.updateMu.Unlock()
+
+	go func() {
+		defer func() {
+			a.updateMu.Lock()
+			a.updateBusy = false
+			a.updateMu.Unlock()
+		}()
+
+		base := UpdateState{
+			LatestVersion: res.LatestVersion,
+			ReleaseURL:    res.ReleaseURL,
+			ReleaseNotes:  res.ReleaseNotes,
+			AssetName:     res.Asset.Name,
+			AssetSize:     res.Asset.Size,
+			Total:         res.Asset.Size,
+			HasInstall:    res.Asset.URL != "" && res.ChecksumAsset.URL != "",
+			CheckedAt:     res.CheckedAt,
+		}
+
+		target, err := updater.ResolveTarget()
+		if err != nil {
+			base.Status = UpdateError
+			base.Message = err.Error()
+			a.store.SetUpdate(base)
+			a.log.Error("update_target_failed", "err", err)
+			a.notify()
+			return
+		}
+
+		base.Status = UpdateInstalling
+		base.Message = fmt.Sprintf("Downloading and verifying %s...", res.LatestVersion)
+		a.store.SetUpdate(base)
+		a.notify()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		defer cancel()
+
+		var lastPush time.Time
+		err = a.updater.DownloadAndInstall(ctx, res, target, func(downloaded, total int64) {
+			now := time.Now()
+			if total > 0 && downloaded < total && now.Sub(lastPush) < 100*time.Millisecond {
+				return
+			}
+			lastPush = now
+			st := base
+			st.Status = UpdateInstalling
+			st.Downloaded = downloaded
+			if total > 0 {
+				st.Total = total
+			}
+			st.Message = fmt.Sprintf("Downloading %s...", res.LatestVersion)
+			a.store.SetUpdate(st)
+			a.notify()
+		})
+		if err != nil {
+			base.Status = UpdateError
+			base.Message = "Update failed: " + err.Error()
+			a.store.SetUpdate(base)
+			a.log.Error("update_install_failed", "target", target.Path, "err", err)
+			_ = a.history.Insert(context.Background(), repositories.Entry{
+				Action: events.ActionAppUpdate,
+				Result: events.ResultFailed,
+				Target: res.LatestVersion,
+				Detail: err.Error(),
+				User:   a.userName,
+			})
+			a.notify()
+			return
+		}
+
+		a.log.Info("update_installed", "version", res.LatestVersion, "target", target.Path, "appimage", target.IsAppImage)
+		_ = a.history.Insert(context.Background(), repositories.Entry{
+			Action: events.ActionAppUpdate,
+			Result: events.ResultSuccess,
+			Target: res.LatestVersion,
+			Detail: "installed to " + target.Path + "; restarting",
+			User:   a.userName,
+		})
+
+		base.Status = UpdateRestarting
+		base.Downloaded = base.Total
+		base.Message = fmt.Sprintf("Update installed (%s). Restarting PortPilot...", res.LatestVersion)
+		a.store.SetUpdate(base)
+		a.notify()
+
+		time.Sleep(450 * time.Millisecond)
+
+		a.updateMu.Lock()
+		t := target
+		a.restartTarget = &t
+		a.updateMu.Unlock()
+		a.notify()
+	}()
+}
+
+// HasPendingRestart reports whether an installed update is waiting to restart.
+func (a *App) HasPendingRestart() bool {
+	a.updateMu.Lock()
+	defer a.updateMu.Unlock()
+	return a.restartTarget != nil
+}
+
+// TakeRestart returns and clears the pending restart target, if any.
+func (a *App) TakeRestart() (updater.Target, bool) {
+	a.updateMu.Lock()
+	defer a.updateMu.Unlock()
+	if a.restartTarget == nil {
+		return updater.Target{}, false
+	}
+	t := *a.restartTarget
+	a.restartTarget = nil
+	return t, true
+}
+
+func (a *App) notify() {
+	if a.invalidate != nil {
+		a.invalidate()
 	}
 }
 

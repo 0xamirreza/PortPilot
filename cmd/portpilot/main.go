@@ -8,6 +8,7 @@ import (
 	"github.com/0xamirreza/portpilot/internal/desktop"
 	"github.com/0xamirreza/portpilot/internal/gui"
 	"github.com/0xamirreza/portpilot/internal/system/privilege"
+	"github.com/0xamirreza/portpilot/internal/updater"
 
 	gioapp "gioui.org/app"
 )
@@ -89,10 +90,17 @@ func run(args []string) int {
 	defer application.Close()
 	go func() {
 		err := gui.Run(application)
+		target, restart := application.TakeRestart()
 		application.Close()
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "portpilot:", err)
 			os.Exit(1)
+		}
+		if restart {
+			if rerr := updater.Start(target, os.Args[1:]); rerr != nil {
+				fmt.Fprintln(os.Stderr, "portpilot: restart failed:", rerr)
+				os.Exit(1)
+			}
 		}
 		os.Exit(0)
 	}()
